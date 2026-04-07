@@ -1,0 +1,142 @@
+---
+# token_generate.yml
+# Generates a persistent ECE roles token (director + coordinator + proxy)
+# on the bootstrap node using the Admin Console API.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini token/token_generate.yml -K
+#
+# If admin password auto-detection fails:
+#   ansible-playbook -i inventory.ini token/token_generate.yml \
+#     -e ece_admin_password='YOUR_PASSWORD' -K
+#
+# The token is saved to: artifacts/control-plane.token
+
+- name: Generate ECE roles token on bootstrap node
+  hosts: ece_bootstrap
+  gather_facts: false
+  become: true
+  vars_files:
+    - ../common_vars.yml
+  vars:
+    ece_admin_password: ""       # Left empty to trigger auto-detection
+    ece_api_host: "{{ ansible_host | default(inventory_hostname) }}"
+    ece_api_port: 12443
+    ece_roles:
+      - director
+      - coordinator
+      - proxy
+    token_persistent: true
+    secrets_json: /data/elastic/bootstrap-state/bootstrap-secrets.json
+
+  tasks:
+    - name: Ensure local artifacts directory exists
+      ansible.builtin.file:
+        path: "{{ roles_token_out | dirname }}"
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+      run_once: true
+
+    # Step 1: Try bootstrap-secrets.json (most reliable source)
+    - name: Check if bootstrap secrets JSON exists
+      ansible.builtin.stat:
+        path: "{{ secrets_json }}"
+      register: secrets_stat
+      when: ece_admin_password | length == 0
+
+    - name: Slurp bootstrap secrets JSON
+      ansible.builtin.slurp:
+        path: "{{ secrets_json }}"
+      register: secrets_raw
+      when: ece_admin_password | length == 0 and secrets_stat.stat.exists
+
+    - name: Parse admin password from bootstrap secrets
+      ansible.builtin.set_fact:
+        _secrets_obj: "{{ secrets_raw.content | b64decode | from_json }}"
+        ece_admin_password: >-
+          {{
+            (_secrets_obj.adminconsole.root_password
+             if (_secrets_obj.adminconsole is defined and _secrets_obj.adminconsole.root_password is defined)
+             else
+            (_secrets_obj.adminconsole.password
+             if (_secrets_obj.adminconsole is defined and _secrets_obj.adminconsole.password is defined)
+             else
+            (_secrets_obj.admin_password
+             if _secrets_obj.admin_password is defined else '')))
+          }}
+      when: ece_admin_password | length == 0 and secrets_raw is defined
+
+    # Step 2: Fallback - parse from ece-install.log
+    - name: Read admin password from ece-install.log (fallback)
+      ansible.builtin.shell: |
+        set -e
+        LOG="/home/{{ ece_admin_user }}/ece-install.log"
+        awk '
+          /Admin username:[[:space:]]*admin/ { f=1; next }
+          f && /^Password:[[:space:]]*/ { print $2; exit }
+        ' "$LOG" || true
+      args:
+        executable: /bin/bash
+      register: admin_pw_from_log
+      changed_when: false
+      when: ece_admin_password | length == 0
+
+    - name: Set password from install log
+      ansible.builtin.set_fact:
+        ece_admin_password: "{{ admin_pw_from_log.stdout | trim }}"
+      when: >
+        ece_admin_password | length == 0 and
+        admin_pw_from_log is defined and
+        (admin_pw_from_log.stdout | trim) | length > 0
+
+    # Step 3: Fail clearly if still no password
+    - name: Assert admin password is available
+      ansible.builtin.assert:
+        that: ece_admin_password | length > 0
+        fail_msg: >
+          Could not auto-detect the Admin password.
+          Pass it explicitly with: -e ece_admin_password='YOUR_PASSWORD'
+          You can find the password in: /home/ece-admin/ece-install.log
+          (under the 'Admin username: admin' block)
+
+    # Step 4: Call the ECE API to create the roles token
+    - name: Create roles token via ECE Admin Console API
+      ansible.builtin.uri:
+        url: "https://{{ ece_api_host }}:{{ ece_api_port }}/api/v1/platform/configuration/security/enrollment-tokens"
+        method: POST
+        user: admin
+        password: "{{ ece_admin_password }}"
+        force_basic_auth: true
+        validate_certs: false
+        headers:
+          Content-Type: "application/json"
+          Accept: "application/json"
+        body_format: json
+        body:
+          persistent: "{{ token_persistent }}"
+          roles: "{{ ece_roles }}"
+        status_code: 200
+      register: token_resp
+
+    - name: Extract token from API response
+      ansible.builtin.set_fact:
+        roles_token: "{{ token_resp.json.token | default(token_resp.json.value | default('')) }}"
+
+    - name: Verify token was returned
+      ansible.builtin.assert:
+        that: roles_token | length > 0
+        fail_msg: "API returned 200 but no token field found in response."
+
+    # Step 5: Save token locally for use by join playbook
+    - name: Save roles token to local file
+      ansible.builtin.copy:
+        dest: "{{ roles_token_out }}"
+        content: "{{ roles_token }}\n"
+        mode: '0600'
+      delegate_to: localhost
+      run_once: true
+
+    - name: Show confirmation (token is masked)
+      ansible.builtin.debug:
+        msg: "Roles token generated successfully. Saved to {{ roles_token_out }} (masked: {{ roles_token[:12] }}...)"

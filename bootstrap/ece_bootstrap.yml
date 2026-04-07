@@ -1,0 +1,509 @@
+---
+# ece_bootstrap.yml
+# Provisions Ubuntu 24.04 and installs the first ECE coordinator node.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini bootstrap/ece_bootstrap.yml -K
+#
+# To enable custom memory settings:
+#   ansible-playbook -i inventory.ini bootstrap/ece_bootstrap.yml -e ece_enable_custom_memory=true -K
+#
+# To skip disk provisioning (if /data is already mounted):
+#   ansible-playbook -i inventory.ini bootstrap/ece_bootstrap.yml --skip-tags disk -K
+
+- name: Provision Ubuntu 24.04 host for ECE and install ECE
+  hosts: ece_bootstrap
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../common_vars.yml
+  vars:
+    timezone: Africa/Cairo
+    # Toggle custom memory settings.
+    # Start with false to avoid bootstrap.conf parse issues on first run.
+    ece_enable_custom_memory: false
+
+  handlers:
+    - name: restart docker
+      ansible.builtin.service:
+        name: docker
+        state: restarted
+
+    - name: daemon-reexec
+      ansible.builtin.command: systemctl daemon-reexec
+
+  pre_tasks:
+    - name: Assert Ubuntu 24.04
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] == "Debian"
+          - ansible_facts['distribution'] == "Ubuntu"
+          - ansible_facts['distribution_major_version'] == "24"
+        fail_msg: "This playbook targets Ubuntu 24.04 (Noble)."
+
+    - name: Stop unattended APT services and timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: no
+        masked: yes
+      loop:
+        - unattended-upgrades
+        - apt-daily.service
+        - apt-daily-upgrade.service
+        - apt-daily.timer
+        - apt-daily-upgrade.timer
+
+    - name: Ensure dpkg not broken
+      ansible.builtin.command: dpkg --configure -a
+      changed_when: false
+
+    - name: Remove stale docker.list if present
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/docker.list
+        state: absent
+
+  tasks:
+    # --- User and sudoers ---
+    - name: Ensure ece-admin user exists
+      ansible.builtin.user:
+        name: "{{ ece_admin_user }}"
+        shell: /bin/bash
+        create_home: yes
+
+    - name: Allow passwordless sudo for ece-admin
+      ansible.builtin.copy:
+        dest: "/etc/sudoers.d/99-{{ ece_admin_user }}"
+        mode: '0440'
+        content: "{{ ece_admin_user }} ALL=(ALL) NOPASSWD: ALL"
+
+    # --- Time and base packages ---
+    - name: Set timezone
+      ansible.builtin.timezone:
+        name: "{{ timezone }}"
+      tags: [time, base]
+
+    - name: Install chrony and base dependencies
+      ansible.builtin.apt:
+        name:
+          - chrony
+          - jq
+          - unzip
+          - software-properties-common
+          - lvm2
+          - xfsprogs
+          - curl
+          - gnupg
+          - ca-certificates
+          - lsb-release
+        update_cache: true
+        state: present
+        force_apt_get: yes
+        lock_timeout: 600
+      tags: [base]
+
+    - name: Enable and start chrony
+      ansible.builtin.service:
+        name: chrony
+        enabled: true
+        state: started
+      tags: [base]
+
+    # --- Docker repo and pinned install ---
+    - name: Ensure docker keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+      tags: [docker]
+
+    - name: Remove existing docker keyring if present
+      ansible.builtin.file:
+        path: /etc/apt/keyrings/docker.gpg
+        state: absent
+      tags: [docker]
+
+    - name: Download Docker GPG key (ASCII)
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: '0644'
+      tags: [docker]
+
+    - name: De-armor Docker GPG key to binary keyring
+      ansible.builtin.command:
+        cmd: gpg --dearmor -o /etc/apt/keyrings/docker.gpg /etc/apt/keyrings/docker.asc
+      args:
+        creates: /etc/apt/keyrings/docker.gpg
+      tags: [docker]
+
+    - name: Ensure keyring readable by apt
+      ansible.builtin.file:
+        path: /etc/apt/keyrings/docker.gpg
+        mode: '0644'
+      tags: [docker]
+
+    - name: Map architecture for Docker repo
+      ansible.builtin.set_fact:
+        docker_arch: "{{ 'arm64' if ansible_architecture in ['aarch64','arm64'] else 'amd64' }}"
+      tags: [docker]
+
+    - name: Add Docker APT repo (stable)
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/docker.list
+        mode: '0644'
+        content: |
+          deb [arch={{ docker_arch }} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu {{ ansible_lsb.codename }} stable
+      tags: [docker]
+
+    - name: apt update after adding Docker repo
+      ansible.builtin.apt:
+        update_cache: yes
+        force_apt_get: yes
+        lock_timeout: 600
+      tags: [docker]
+
+    - name: Install pinned Docker packages
+      ansible.builtin.apt:
+        name: "{{ docker_packages }}"
+        state: present
+        force_apt_get: yes
+        lock_timeout: 600
+      tags: [docker]
+
+    - name: Enable and start docker
+      ansible.builtin.service:
+        name: docker
+        enabled: true
+        state: started
+      tags: [docker]
+
+    - name: Hold Docker packages to prevent unintended upgrades
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - docker-ce
+        - docker-ce-cli
+        - containerd.io
+      tags: [docker]
+
+    # --- Docker daemon hardening ---
+    - name: Render /etc/docker/daemon.json
+      ansible.builtin.template:
+        src: templates/docker-daemon.json.j2
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+      notify: restart docker
+      tags: [docker, hardening]
+
+    - name: Ensure ece-admin is in docker group
+      ansible.builtin.user:
+        name: "{{ ece_admin_user }}"
+        append: true
+        groups: docker
+      tags: [docker, users]
+
+    - name: Refresh SSH connection so new groups apply
+      ansible.builtin.meta: reset_connection
+      tags: [docker, users]
+
+    - name: Verify ece-admin sees docker group
+      become_user: "{{ ece_admin_user }}"
+      ansible.builtin.command: id -nG
+      register: id_groups
+      changed_when: false
+      tags: [docker, users]
+
+    - name: Assert docker group is active for ece-admin
+      ansible.builtin.assert:
+        that: "'docker' in id_groups.stdout.split()"
+        fail_msg: "ece-admin does not see the docker group. Re-run the playbook."
+        success_msg: "ece-admin sees the docker group."
+      tags: [docker, users]
+
+    - name: Check docker.sock group is docker
+      ansible.builtin.stat:
+        path: /var/run/docker.sock
+      register: dockersock
+      changed_when: false
+      tags: [docker]
+
+    - name: Fix docker.sock group if needed
+      ansible.builtin.shell: |
+        set -e
+        chgrp docker /var/run/docker.sock
+        chmod 660 /var/run/docker.sock
+      when: dockersock.stat.gr_name is defined and dockersock.stat.gr_name != "docker"
+      tags: [docker]
+
+    # --- UFW off (ECE requires wide container networking) ---
+    - name: Disable ufw if present
+      ansible.builtin.service:
+        name: ufw
+        enabled: false
+        state: stopped
+      ignore_errors: true
+      tags: [firewall]
+
+    # --- Sysctl and file descriptor limits ---
+    - name: Create sysctl.d drop-in for ECE
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-ece.conf
+        mode: '0644'
+        content: |
+          # ECE required sysctl settings
+          {% for k, v in sysctl_network.items() %}
+          {{ k }} = {{ v }}
+          {% endfor %}
+      tags: [sysctl]
+
+    - name: Apply sysctl settings
+      ansible.builtin.command: sysctl --system
+      changed_when: false
+      tags: [sysctl]
+
+    - name: Raise DefaultLimitNOFILE in systemd (system-wide)
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/system.conf
+        line: "DefaultLimitNOFILE={{ systemd_default_nofile }}"
+        create: yes
+      notify: daemon-reexec
+      tags: [limits]
+
+    - name: Raise DefaultLimitNOFILE in systemd (user sessions)
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/user.conf
+        line: "DefaultLimitNOFILE={{ systemd_default_nofile }}"
+        create: yes
+      notify: daemon-reexec
+      tags: [limits]
+
+    # --- GRUB: cgroup.memory=nokmem (required by ECE) ---
+    - name: Read current GRUB config
+      ansible.builtin.slurp:
+        path: /etc/default/grub
+      register: grub_raw
+      tags: [grub]
+
+    - name: Ensure cgroup.memory=nokmem present in GRUB_CMDLINE_LINUX
+      ansible.builtin.lineinfile:
+        path: /etc/default/grub
+        regexp: '^GRUB_CMDLINE_LINUX="(.*)"$'
+        line: 'GRUB_CMDLINE_LINUX="\1 cgroup.memory=nokmem"'
+        backrefs: true
+      when: grub_raw.content | b64decode is not search('cgroup.memory=nokmem')
+      register: grub_edit
+      tags: [grub]
+
+    - name: Update GRUB if changed
+      ansible.builtin.command: update-grub
+      when: grub_edit is changed
+      tags: [grub]
+
+    - name: Reboot to apply GRUB changes
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+      when: grub_edit is changed
+      tags: [grub]
+
+    - name: Verify cgroup.memory=nokmem is active
+      ansible.builtin.command: cat /proc/cmdline
+      register: cmdline
+      changed_when: false
+      tags: [grub]
+
+    - name: Assert nokmem present in kernel cmdline
+      ansible.builtin.assert:
+        that: "cmdline.stdout is search('cgroup.memory=nokmem')"
+        success_msg: "Kernel cmdline includes cgroup.memory=nokmem."
+      tags: [grub]
+
+    # --- Disable swap ---
+    - name: Disable swap immediately
+      ansible.builtin.command: swapoff -a
+      changed_when: false
+      tags: [swap]
+
+    - name: Comment out swap entries in /etc/fstab (persist after reboot)
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^\s*([^#]\S+\s+\S+\s+swap\s+.*)$'
+        replace: '# \1'
+      tags: [swap]
+
+    # --- Prepare /data on XFS with ftype=1 ---
+    - name: Create /data directory owned by ece-admin
+      ansible.builtin.file:
+        path: "{{ ece_data_mount }}"
+        state: directory
+        owner: "{{ ece_admin_user }}"
+        group: "{{ ece_admin_user }}"
+        mode: '0755'
+      tags: [disk]
+
+    - name: Ensure /etc/fstab has /data mount entry
+      ansible.builtin.mount:
+        path: "{{ ece_data_mount }}"
+        src: "{{ ece_data_device }}"
+        fstype: xfs
+        opts: defaults
+        state: present
+      tags: [disk]
+
+    - name: Mount /data
+      ansible.builtin.mount:
+        path: "{{ ece_data_mount }}"
+        src: "{{ ece_data_device }}"
+        fstype: xfs
+        opts: defaults
+        state: mounted
+      tags: [disk]
+
+    # --- ECE storage directory ---
+    - name: Ensure ECE storage directory exists and is owned by ece-admin
+      ansible.builtin.file:
+        path: "{{ ece_storage_path }}"
+        state: directory
+        owner: "{{ ece_admin_user }}"
+        group: "{{ ece_admin_user }}"
+        mode: '0755'
+      tags: [ece]
+
+    # --- Download ECE installer ---
+    - name: Download ECE installer to ece-admin home
+      become_user: "{{ ece_admin_user }}"
+      ansible.builtin.get_url:
+        url: https://download.elastic.co/cloud/elastic-cloud-enterprise.sh
+        dest: "{{ ece_script_path }}"
+        mode: '0755'
+      tags: [ece]
+
+    # --- Clean any failed bootstrap artifacts from previous attempts ---
+    - name: Clean previous bootstrap artifacts
+      become_user: "{{ ece_admin_user }}"
+      ansible.builtin.shell: |
+        set -e
+        docker rm -f $(docker ps -aq --filter name=elastic-cloud-enterprise) 2>/dev/null || true
+        rm -rf {{ ece_storage_path }}/logs/bootstrap-logs || true
+        rm -f  {{ ece_storage_path }}/bootstrap-state || true
+        rm -rf {{ ece_storage_path }}/bootstrap-* || true
+        rm -rf {{ ece_storage_path }}/elastic_cloud_apps || true
+      args:
+        executable: /bin/bash
+      changed_when: true
+      tags: [ece, cleanup]
+
+    # --- Sanity check: ECE requires uid/gid >= 1000 ---
+    - name: Check numeric uid and gid for ece-admin
+      become_user: "{{ ece_admin_user }}"
+      ansible.builtin.command: bash -lc 'echo "$(id -u) $(id -g)"'
+      register: uidgid
+      changed_when: false
+      tags: [ece]
+
+    - name: Assert uid and gid are >= 1000
+      ansible.builtin.assert:
+        that:
+          - "(uidgid.stdout.split()[0] | int) >= 1000"
+          - "(uidgid.stdout.split()[1] | int) >= 1000"
+        fail_msg: "ECE requires uid and gid >= 1000 for the install user."
+      tags: [ece]
+
+    # --- Run ECE installer (without custom memory - default safe path) ---
+    - name: Install ECE and capture logs (default memory settings)
+      when: not ece_enable_custom_memory
+      become_user: "{{ ece_admin_user }}"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        "{{ ece_script_path }}" install \
+          --availability-zone {{ ece_az }} \
+          --host-storage-path {{ ece_storage_path }} 2>&1 | tee "{{ ece_log_user }}"
+      args:
+        executable: /bin/bash
+      register: ece_install
+      changed_when: true
+      failed_when: false
+      tags: [ece]
+
+    # --- Run ECE installer (with custom memory settings) ---
+    - name: Install ECE and capture logs (custom memory settings)
+      when: ece_enable_custom_memory
+      become_user: "{{ ece_admin_user }}"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export MEMJSON='{{ ece_memjson | to_json }}'
+        "{{ ece_script_path }}" install \
+          --availability-zone {{ ece_az }} \
+          --host-storage-path {{ ece_storage_path }} \
+          --memory-settings "$MEMJSON" 2>&1 | tee "{{ ece_log_user }}"
+      args:
+        executable: /bin/bash
+      register: ece_install
+      changed_when: true
+      failed_when: false
+      tags: [ece]
+
+    # --- Diagnostics if installer fails ---
+    - name: Wait for bootstrap.log if install failed
+      ansible.builtin.wait_for:
+        path: "{{ ece_storage_path }}/logs/bootstrap-logs/bootstrap.log"
+        timeout: 180
+      register: boot_wait
+      when: ece_install.rc != 0
+      tags: [ece]
+
+    - name: Tail last 120 lines of bootstrap.log
+      ansible.builtin.command: tail -n 120 {{ ece_storage_path }}/logs/bootstrap-logs/bootstrap.log
+      register: boot_tail
+      changed_when: false
+      when: ece_install.rc != 0 and boot_wait is succeeded
+      tags: [ece]
+
+    - name: Show bootstrap.log tail
+      ansible.builtin.debug:
+        var: boot_tail.stdout
+      when: ece_install.rc != 0 and boot_tail is defined
+      tags: [ece]
+
+    - name: Fail the play if installer exited non-zero
+      ansible.builtin.fail:
+        msg: "ECE installer exited with rc={{ ece_install.rc }}. See {{ ece_log_user }} for details."
+      when: ece_install.rc != 0
+      tags: [ece]
+
+    # --- Wait for ECE containers to come up ---
+    - name: Wait for ECE core containers to appear
+      ansible.builtin.shell: docker ps --format '{{ "{{" }}.Names{{ "}}" }}' | grep -E '{{ ece_container_regex }}'
+      register: ece_containers
+      retries: 20
+      delay: 30
+      changed_when: false
+      until: ece_containers.rc == 0
+      tags: [ece]
+
+    - name: Copy ECE install log to /var/log
+      ansible.builtin.copy:
+        src: "{{ ece_log_user }}"
+        dest: "{{ ece_log_root }}"
+        owner: root
+        group: root
+        mode: '0644'
+        remote_src: true
+      tags: [ece]
+
+    - name: Show running containers summary
+      ansible.builtin.command: docker ps
+      register: docker_ps
+      changed_when: false
+      tags: [ece]
+
+    - name: Assert expected ECE containers are running
+      ansible.builtin.assert:
+        that: docker_ps.stdout is search(ece_container_regex)
+        fail_msg: "ECE containers not found. Check {{ ece_log_user }} and bootstrap logs under {{ ece_storage_path }}."
+        success_msg: "ECE installed successfully. Core containers are running."
+      tags: [ece]

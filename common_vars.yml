@@ -1,0 +1,58 @@
+# common_vars.yml
+# Shared variables used by both the bootstrap and join playbooks.
+# Edit these before running any playbook.
+
+# ===== User =====
+ece_admin_user: ece-admin
+
+# ===== Paths =====
+ece_storage_path: /data/elastic
+ece_data_device: /dev/sdb
+ece_data_mount: /data
+
+# ===== ECE Install =====
+ece_az: "A"                       # Availability zone for the bootstrap node
+coordinator_host: 10.7.75.11      # Bootstrap node IP (used by join playbook)
+availability_zone_join: "C"       # Availability zone for additional nodes
+
+# ===== Docker packages (pinned for ECE 4.0 on Ubuntu 24.04) =====
+docker_packages:
+  - "docker-ce=5:26.0.2-1~ubuntu.24.04~noble"
+  - "docker-ce-cli=5:26.0.2-1~ubuntu.24.04~noble"
+  - "containerd.io"
+
+# ===== Memory settings (YAML dict, serialised to JSON at runtime) =====
+# These are per-component JVM heap sizes for a single large-host deployment.
+# Adjust for your hardware. ECE recommends >= 32 GB total RAM.
+ece_memjson:
+  runner:        { xms: "1G", xmx: "1G" }
+  allocator:     { xms: "4G", xmx: "4G" }
+  zookeeper:     { xms: "8G", xmx: "8G" }
+  director:      { xms: "1G", xmx: "1G" }
+  constructor:   { xms: "4G", xmx: "4G" }
+  admin-console: { xms: "8G", xmx: "8G" }
+
+# ===== Sysctl settings required by ECE =====
+sysctl_network:
+  net.ipv4.ip_forward: 1
+  net.ipv4.conf.all.forwarding: 1
+  net.ipv4.conf.all.accept_redirects: 0
+  net.ipv4.conf.default.accept_redirects: 0
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.conf.default.send_redirects: 0
+  vm.max_map_count: 262144
+  vm.swappiness: 1
+  net.ipv4.ip_local_port_range: "20001 61000"
+  fs.file-max: 1000000
+
+systemd_default_nofile: 1048576
+
+# ===== Derived paths (do not edit) =====
+ece_user_home: "/home/{{ ece_admin_user }}"
+ece_script_path: "/home/{{ ece_admin_user }}/elastic-cloud-enterprise.sh"
+ece_log_user: "/home/{{ ece_admin_user }}/ece-install.log"
+ece_log_root: "/var/log/ece-install.log"
+ece_container_regex: "zookeeper|director|allocator|constructor|admin|proxy"
+
+# ===== Token file (written by token_generate.yml, read by join playbook) =====
+roles_token_out: "artifacts/control-plane.token"

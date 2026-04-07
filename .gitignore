@@ -1,0 +1,14 @@
+# Secrets and generated tokens - never commit these
+artifacts/*.token
+artifacts/*.key
+artifacts/*.pem
+
+# Ansible retry files
+*.retry
+
+# OS and editor files
+.DS_Store
+*.swp
+*.swo
+__pycache__/
+*.pyc
